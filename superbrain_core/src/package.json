@@ -1,0 +1,20 @@
+{
+  "name": "src",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "@larksuiteoapi/node-sdk": "^1.59.0",
+    "dotenv": "^17.3.1",
+    "express": "^5.2.1",
+    "undici": "^7.22.0",
+    "ws": "^8.19.0"
+  }
+}
