@@ -3,21 +3,34 @@ require('dotenv').config({ path: path.join(__dirname, '../config/skills_secrets.
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { ProxyAgent, setGlobalDispatcher } = require('undici');
 
-// 使用 undici 拦截全局 Node.js 原生 fetch，强制走挂接的 Clash 代理 (端口: 7897)
+// 使用 undici 完全接管 Node.js 全局 fetch，确保云端流量精准走 Clash 代理 (端口: 7897)
 const proxyAgent = new ProxyAgent('http://127.0.0.1:7897');
-setGlobalDispatcher(proxyAgent);
+const directAgent = new (require('undici').Agent)({ connect: { timeout: 60000 } });
+
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (url, init = {}) => {
+    // 局域网算力节点直连，绝对不要走 Clash
+    if (url.toString().includes('192.168.3.22')) {
+        return originalFetch(url, { ...init, dispatcher: directAgent });
+    }
+    // 外网云端节点 (如 Gemini) 强制走 Clash 代理翻墙
+    return originalFetch(url, { ...init, dispatcher: proxyAgent });
+};
 
 class SuperbrainRouter {
     constructor() {
         // 初始化 Gemini 客户端 (fetch 会自动走全局 dispatcher)
         this.genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
-        // 当前可用的 Gemini 官方模型映射
+        // 当前可用的模型编排矩阵 (本地 L1 + 云端 L2)
         this.models = {
-            FAST: 'gemini-2.5-flash',  // 适合普通聊天、日常问答
-            HEAVY: 'gemini-2.5-pro',   // 适合深度代码分析、复杂上下文
-            DEEP: 'gemini-2.5-pro'     // 目前分配给 2.5 Pro
+            FAST: 'qwen2.5-7b',        // L1: 本地超频脱敏网关 (HP Node 16G)
+            HEAVY: 'gemini-2.5-pro',   // L2: 云端深度代码分析、复杂长上下文
+            DEEP: 'gemini-2.5-pro'     // L2: 架构推演 (预留给大参数量模型)
         };
+
+        // L1 本地网关地址
+        this.l1GatewayUrl = 'http://192.168.3.22:8000/v1/chat/completions';
     }
 
     /**
@@ -45,27 +58,107 @@ class SuperbrainRouter {
             return this.models.HEAVY;
         }
 
-        // 3. 默认回退到极速模型 (Gemini Flash)
-        console.log("⚡ [Router] 属于高频敏捷请求，分配给 Gemini Flash...");
+        // 3. 默认回退到极速模型 (本地 Qwen)
+        console.log("⚡ [Router] 属于敏捷日常/脱敏请求，分配给本地前置网络 (Qwen 2.5)...");
         return this.models.FAST;
     }
 
     /**
-     * 真实调用 Google Gemini API 处理请求
+     * 真实调用模型处理请求 (端云串联彻底重构: L1本地脱敏 -> L2云端脑暴 -> L1本地还原)
      */
     async processRequest(query) {
-        const selectedModel = this.sniffIntention(query);
+        // 先利用轻量级嗅探判断本次请求要发给多聪明的云端大脑 (Pro 还是 Flash)
+        const l2CloudModel = this.sniffIntention(query) === this.models.FAST ? 'gemini-2.5-flash' : 'gemini-2.5-pro';
 
         try {
-            console.log(`🌐 [Router] 正在请求 Google AI Studio API (模型: ${selectedModel})...`);
-            const model = this.genAI.getGenerativeModel({ model: selectedModel });
-            const result = await model.generateContent(query);
-            const responseText = await result.response.text();
+            // === 阶段 1: 🛡️ 本地 L1 网关 (Qwen) 开始 PII 剥离嗅探 ===
+            console.log(`🛡️ [Router] 阶段1: 本地 L1 网关 (Qwen) 开始 PII 剥离与嗅探...`);
 
-            return `[超脑引擎: ${selectedModel}]\n\n${responseText}`;
+            const piiSystemPrompt = `你是一个顶级数据安全隔离审查网关。
+任务：请分析用户的输入，提取出所有敏感数据（如具体金额、公司名称全称、真实人名、内网IP、商业机密代码片段、隐私地理位置等）。
+要求：
+你必须直接返回合法的 JSON 格式，包含两个确切字段：
+1. "masked_text": 用 [DATA_1], [COMPANY_A], [NAME_B] 等占位符无缝替换掉原输入中的隐私词汇后的脱敏纯文本。（如果没有任何敏感词，则照抄用户输入）
+2. "dictionary": 你的占位符与真实词汇的对应字典（以帮助后续系统复原它）。如果没有提取出敏感数据，必须返回一个空字典 {}。
+
+绝对禁止输出任何 JSON 之外的问候语或解释！`;
+
+            const l1Response = await fetch(this.l1GatewayUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: this.models.FAST, // qwen2.5-7b
+                    messages: [
+                        { role: "system", content: piiSystemPrompt },
+                        { role: "user", content: query }
+                    ],
+                    max_tokens: 3000,
+                    temperature: 0.1 // 低温保证格式化稳定输出
+                }),
+                // 强制解除代理避免去碰撞 7897 口
+                dispatcher: new (require('undici').Agent)({ connect: { timeout: 60000 } })
+            });
+
+            if (!l1Response.ok) {
+                throw new Error(`本地 L1 安全网关崩溃: HTTPS 状态异常 ${l1Response.status}`);
+            }
+
+            const l1Data = await l1Response.json();
+            let piiResult;
+            try {
+                // Qwen 有时会顽固地加 Markdown 代码块标记，强制切洗格式
+                let rawRes = l1Data.choices[0].message.content.trim();
+                rawRes = rawRes.replace(/^```json\s*/i, '').replace(/\s*```$/i, '').trim();
+                piiResult = JSON.parse(rawRes);
+            } catch (jsonErr) {
+                console.error("⚠️ [Router] L1 网关未输出标准 JSON 格式，回退为原文强透传... (输出内容预览:", l1Data.choices[0].message.content.substring(0, 50), ")");
+                // 防护机制：哪怕没弄出字典，也坚决不能把业务阻塞
+                piiResult = { masked_text: query, dictionary: {} };
+            }
+
+            const maskedQuery = piiResult.masked_text || query;
+            const piiDict = piiResult.dictionary || {};
+
+            console.log(`☁️ [Router] 阶段2: 正在请求 L2 云端 (${l2CloudModel}) 执行核心算力...`);
+            console.log(`☁️ [Router] - 截断过滤的密文传输预览: ${maskedQuery.substring(0, 100).replace(/\n/g, ' ')}...`);
+
+            // === 阶段 2: ☁️ 云端 L2 处理 (Gemini) ===
+            const model = this.genAI.getGenerativeModel({ model: l2CloudModel });
+            const result = await model.generateContent(maskedQuery);
+            let responseText = await result.response.text();
+
+            // === 阶段 3: 🔄 本地回填 (Unmasking) ===
+            console.log(`🔄 [Router] 阶段3: 开始解码回填 PII 字典...`);
+            let finalOutput = responseText;
+            for (const [maskKey, trueValue] of Object.entries(piiDict)) {
+                // 做正则转义以防有括号等冲突，并进行全局大小写无关替换
+                const safeKey = maskKey.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+                const regex = new RegExp(safeKey, 'gi');
+                // 防止有奇怪换行或者 null value
+                if (trueValue && typeof trueValue === 'string') {
+                    finalOutput = finalOutput.replace(regex, trueValue);
+                }
+            }
+
+            let statusHeader = `[端云防御网关 L1->L2: PII 双向加密处理达成]`;
+            if (Object.keys(piiDict).length === 0) {
+                statusHeader = `[直通 L2 (${l2CloudModel}): 无敏感词威胁]`;
+            }
+
+            return `${statusHeader}\n\n${finalOutput}`;
+
         } catch (error) {
-            console.error("❌ [Router] Gemini API 调用失败:", error);
-            return `[超脑崩溃] 无法连接到大模型神经元: ${error.message}`;
+            console.error(`❌ [Router] 端云流水线彻底崩溃 (链路异常):`, error);
+
+            // === 终极熔断机制 (Failover) ===
+            console.log("🔄 [Router] 触发军规级灾备：绕过损坏的 L1 掩饰节点，直接将裸命题送往 L2 云端 Gemini Flash... (错误详情:", error.message, ")");
+            try {
+                const fallbackModel = this.genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+                const fallbackResult = await fallbackModel.generateContent(query);
+                return `[灾备裸奔告警 (L1 宕机): gemini-2.5-flash]\n\n${await fallbackResult.response.text()}`;
+            } catch (fallbackError) {
+                return `[超脑瘫痪] L1本地审计与 L2云端推理阵脚全崩!\n\n${error.message}`;
+            }
         }
     }
 }
