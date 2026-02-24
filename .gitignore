@@ -6,3 +6,5 @@ test_gemini.js
 .DS_Store
 .openclaw/
 openclaw_src/
+# 彻底封死整个 config 目录，防止未来任何人误传非 .env 的机密文件
+superbrain_core/config/
