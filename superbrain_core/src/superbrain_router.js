@@ -122,10 +122,45 @@ class SuperbrainRouter {
             console.log(`☁️ [Router] 阶段2: 正在请求 L2 云端 (${l2CloudModel}) 执行核心算力...`);
             console.log(`☁️ [Router] - 截断过滤的密文传输预览: ${maskedQuery.substring(0, 100).replace(/\n/g, ' ')}...`);
 
-            // === 阶段 2: ☁️ 云端 L2 处理 (Gemini) ===
-            const model = this.genAI.getGenerativeModel({ model: l2CloudModel });
-            const result = await model.generateContent(maskedQuery);
-            let responseText = await result.response.text();
+            // === 阶段 2: ☁️ 云端 L2 处理 (Gemini) 及 L3 (Nvidia) 梯次容灾 ===
+            let responseText = "";
+            let l3Triggered = false;
+            let nvidiaModel = l2CloudModel === 'gemini-2.5-flash' ? 'meta/llama-3.1-8b-instruct' : 'meta/llama-3.1-405b-instruct';
+
+            try {
+                const model = this.genAI.getGenerativeModel({ model: l2CloudModel });
+                const result = await model.generateContent(maskedQuery);
+                responseText = await result.response.text();
+            } catch (l2Error) {
+                console.error(`❌ [Router] L2 云端 (Gemini) 崩溃或拒绝服务:`, l2Error.message);
+                console.log(`🔄 [Router] 触发 L3 容灾：0.1秒内平滑切换至 NVIDIA 计算集群 (${nvidiaModel})...`);
+                l3Triggered = true;
+
+                if (!process.env.NVIDIA_API_KEY) {
+                    throw new Error(`Gemini 崩溃且未配置 NVIDIA_API_KEY，容灾链路中断: ${l2Error.message}`);
+                }
+
+                // 调度 NVIDIA API (会经过我们之前覆写的 globalThis.fetch 套用 Proxy)
+                const nvResponse = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${process.env.NVIDIA_API_KEY}`
+                    },
+                    body: JSON.stringify({
+                        model: nvidiaModel,
+                        messages: [{ role: "user", content: maskedQuery }],
+                        max_tokens: 2048,
+                        temperature: 0.7
+                    })
+                });
+
+                if (!nvResponse.ok) {
+                    throw new Error(`NVIDIA L3 容灾节点异常: ${nvResponse.status} ${nvResponse.statusText}`);
+                }
+                const nvData = await nvResponse.json();
+                responseText = nvData.choices[0].message.content;
+            }
 
             // === 阶段 3: 🔄 本地回填 (Unmasking) ===
             console.log(`🔄 [Router] 阶段3: 开始解码回填 PII 字典...`);
@@ -140,9 +175,13 @@ class SuperbrainRouter {
                 }
             }
 
-            let statusHeader = `[端云防御网关 L1->L2: PII 双向加密处理达成]`;
-            if (Object.keys(piiDict).length === 0) {
+            let statusHeader = '';
+            if (l3Triggered) {
+                statusHeader = `[云端容灾切换成功: Gemini 宕机 -> Nvidia Llama 3]`;
+            } else if (Object.keys(piiDict).length === 0) {
                 statusHeader = `[直通 L2 (${l2CloudModel}): 无敏感词威胁]`;
+            } else {
+                statusHeader = `[端云防御网关 L1->L2: PII 双向加密处理达成]`;
             }
 
             return `${statusHeader}\n\n${finalOutput}`;
